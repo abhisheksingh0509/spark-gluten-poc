@@ -1,0 +1,126 @@
+name: spark-gluten-poc
+
+# Shared config for every Spark/Livy container: same image, amd64, run as root
+# (keeps the shared event-log volume writable), same network + project mount.
+x-common: &common
+  image: spark-gluten-poc:latest
+  platform: linux/amd64
+  user: root
+  networks: [poc]
+  volumes:
+    - ./:/workspace
+    - spark_events:/opt/spark/spark-events
+    - ivy_cache:/root/.ivy2
+  entrypoint: ["/bin/bash", "-c"]
+
+services:
+  spark-master:
+    <<: *common
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        SPARK_IMAGE_TAG: ${SPARK_IMAGE_TAG}
+        GLUTEN_VERSION: ${GLUTEN_VERSION}
+        LIVY_VERSION: ${LIVY_VERSION}
+    container_name: spark-master
+    hostname: spark-master
+    command:
+      - /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master --host spark-master --port 7077 --webui-port 8080
+    ports:
+      - "8080:8080"   # Master web UI
+      - "7077:7077"   # Master RPC
+
+  spark-worker:
+    <<: *common
+    container_name: spark-worker
+    hostname: spark-worker
+    depends_on: [spark-master]
+    environment:
+      SPARK_WORKER_MEMORY: ${WORKER_MEMORY}
+      SPARK_WORKER_CORES: ${WORKER_CORES}
+    command:
+      - /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077 --webui-port 8081
+    ports:
+      - "8081:8081"   # Worker web UI
+
+  spark-history:
+    <<: *common
+    container_name: spark-history
+    hostname: spark-history
+    depends_on: [spark-master]
+    environment:
+      SPARK_HISTORY_OPTS: >-
+        -Dspark.history.fs.logDirectory=file:/opt/spark/spark-events
+        -Dspark.history.ui.port=18080
+    command:
+      - /opt/spark/bin/spark-class org.apache.spark.deploy.history.HistoryServer
+    ports:
+      - "18080:18080" # History server (inspect finished apps + SQL DAGs)
+
+  # Idle box you exec into to run spark-sql / spark-submit / pyspark.
+  spark-client:
+    <<: *common
+    container_name: spark-client
+    hostname: spark-client
+    depends_on: [spark-master, spark-worker]
+    command:
+      - tail -f /dev/null
+    ports:
+      - "4040:4040"   # Live driver UI while a job runs
+      - "4041:4041"
+
+  # Opt-in (profile "connect"): a Gluten-enabled Spark Connect server so a LOCAL
+  # uv/pure-python PySpark client can drive the native engine over gRPC.
+  #   docker compose --profile connect up -d spark-connect   (or: make connect-up)
+  # First start downloads the spark-connect package into the shared ivy cache.
+  spark-connect:
+    <<: *common
+    container_name: spark-connect
+    hostname: spark-connect
+    profiles: ["connect"]
+    depends_on: [spark-master]
+    command:
+      - >
+        /opt/spark/sbin/start-connect-server.sh
+        --packages org.apache.spark:spark-connect_2.12:3.5.8
+        --master 'local[*]'
+        --conf spark.connect.grpc.binding.address=0.0.0.0
+        --conf spark.plugins=org.apache.gluten.GlutenPlugin
+        --conf spark.gluten.enabled=true
+        --conf spark.shuffle.manager=org.apache.spark.shuffle.sort.ColumnarShuffleManager
+        --conf spark.memory.offHeap.enabled=true
+        --conf spark.memory.offHeap.size=2g
+        --conf spark.driver.extraClassPath='/opt/gluten/jars/*'
+        --conf spark.executor.extraClassPath='/opt/gluten/jars/*'
+        --conf spark.driver.extraJavaOptions='-XX:+IgnoreUnrecognizedVMOptions -Dio.netty.tryReflectionSetAccessible=true --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED'
+        --conf spark.executor.extraJavaOptions='-XX:+IgnoreUnrecognizedVMOptions -Dio.netty.tryReflectionSetAccessible=true --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED'
+        && sleep 8 && tail -F /opt/spark/logs/*connect*
+    ports:
+      - "15002:15002"  # Spark Connect gRPC
+
+  livy:
+    <<: *common
+    container_name: livy
+    hostname: livy
+    depends_on: [spark-master, spark-worker]
+    environment:
+      LIVY_CONF_DIR: /workspace/conf/livy
+    command:
+      - /opt/livy/bin/livy-server start && sleep 4 && tail -F /opt/livy/logs/*.out
+    ports:
+      - "8998:8998"   # Livy REST API
+    healthcheck:
+      test: ["CMD", "bash", "-lc", "curl -sf http://localhost:8998/version || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+networks:
+  poc:
+    driver: bridge
+
+volumes:
+  spark_events:
+  ivy_cache:

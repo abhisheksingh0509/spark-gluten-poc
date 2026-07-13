@@ -1,0 +1,23 @@
+[project]
+name = "spark-gluten-poc"
+version = "0.1.0"
+description = "PySpark playground for Apache Spark + Gluten/Velox + Livy"
+readme = "README.md"
+# Match the cluster's Python (3.10) so Spark Connect / cloudpickle stay compatible.
+requires-python = ">=3.10,<3.11"
+dependencies = [
+    # The [connect] extra pulls grpcio/protobuf so the SAME package works both as a
+    # local[*] engine (needs host Java) and as a pure-python Spark Connect client.
+    "pyspark[connect]==3.5.8",
+    "pandas>=2.0",
+    "pyarrow>=14.0",
+]
+
+[dependency-groups]
+dev = [
+    "ipython>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.ruff]
+line-length = 100
